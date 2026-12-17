@@ -46,7 +46,14 @@ struct AppState {
     /// identikey-auth challenge issuer / verifier for this server name.
     identity_verifier: Arc<conduit::identity::IdentityVerifier>,
     /// Optional RP client for an identikey-core (or any OIDC) issuer.
+    /// This is the authority SSO asks.
     oidc_client: Option<Arc<identikey_oidc_client::OidcClient>>,
+    /// Extra issuers whose ID tokens are accepted. Empty unless
+    /// `CONDUIT_OIDC_TRUSTED_ISSUERS` names them. Discovery is best-effort.
+    oidc_extra: Arc<std::sync::RwLock<Vec<Arc<identikey_oidc_client::OidcClient>>>>,
+    /// Issuers that failed discovery, retried with a backoff so an offline
+    /// global OP does not stall local login.
+    oidc_pending: Arc<std::sync::Mutex<PendingOidc>>,
     /// Confidential-client config for Matrix SSO. None = no browser redirect.
     oidc_sso: Option<Arc<conduit_server::api::client::sso::OidcSsoConfig>>,
     sso_sessions: Arc<conduit_server::api::client::sso::SsoSessionStore>,
@@ -126,6 +133,52 @@ impl AuthState for AppState {
     }
     fn oidc_client(&self) -> Option<Arc<identikey_oidc_client::OidcClient>> {
         self.oidc_client.clone()
+    }
+    fn oidc_trusted_clients(&self) -> Vec<Arc<identikey_oidc_client::OidcClient>> {
+        let mut clients = Vec::new();
+        if let Some(primary) = &self.oidc_client {
+            clients.push(Arc::clone(primary));
+        }
+        if let Ok(extra) = self.oidc_extra.read() {
+            clients.extend(extra.iter().cloned());
+        }
+        clients
+    }
+    fn prepare_oidc_trusted_clients(&self) -> impl std::future::Future<Output = ()> + Send {
+        let due = self
+            .oidc_pending
+            .lock()
+            .map(|pending| !pending.specs.is_empty() && std::time::Instant::now() >= pending.not_before)
+            .unwrap_or(false);
+        async move {
+        if !due {
+            return;
+        }
+        let specs = {
+            let Ok(mut pending) = self.oidc_pending.lock() else {
+                return;
+            };
+            std::mem::take(&mut pending.specs)
+        };
+        let mut still = Vec::new();
+        let mut ready = Vec::new();
+        for (issuer, audience) in specs {
+            match discover_trusted_issuer(&self.http, &issuer, &audience).await {
+                Some(client) => {
+                    tracing::info!(issuer = %issuer, "trusted oidc issuer ready");
+                    ready.push(client);
+                }
+                None => still.push((issuer, audience)),
+            }
+        }
+        if let Ok(mut extra) = self.oidc_extra.write() {
+            extra.extend(ready);
+        }
+        if let Ok(mut pending) = self.oidc_pending.lock() {
+            pending.specs = still;
+            pending.not_before = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        }
+        }
     }
     fn oidc_sso(&self) -> Option<Arc<conduit_server::api::client::sso::OidcSsoConfig>> {
         self.oidc_sso.clone()
@@ -472,6 +525,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
 
+    let (oidc_extra, oidc_pending) = load_trusted_oidc_issuers(
+        &http,
+        oidc_client.as_deref(),
+        &oidc_audience,
+    )
+    .await;
+
     let sso_sessions = Arc::new(conduit_server::api::client::sso::SsoSessionStore::new());
     let login_tokens = Arc::new(conduit_server::api::client::sso::LoginTokenStore::new());
 
@@ -481,6 +541,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         minter,
         identity_verifier,
         oidc_client,
+        oidc_extra,
+        oidc_pending,
         oidc_sso,
         sso_sessions,
         login_tokens,
@@ -860,6 +922,108 @@ async fn health() -> &'static str {
     "ok"
 }
 
+struct PendingOidc {
+    specs: Vec<(String, String)>,
+    not_before: std::time::Instant,
+}
+
+/// `CONDUIT_OIDC_TRUSTED_ISSUERS` is a comma-separated list of extra
+/// issuers. `issuer|audience` overrides the audience for that entry.
+/// The primary issuer is skipped. Entries are deduped.
+fn trusted_oidc_specs(raw: &str, default_audience: &str, primary: &str) -> Vec<(String, String)> {
+    let primary = primary.trim_end_matches('/');
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (issuer, audience) = match part.split_once('|') {
+            Some((issuer, audience)) => (issuer.trim(), audience.trim()),
+            None => (part, default_audience),
+        };
+        if issuer.is_empty() || audience.is_empty() {
+            continue;
+        }
+        let issuer = issuer.trim_end_matches('/');
+        if issuer == primary || out.iter().any(|(have, _)| have == issuer) {
+            continue;
+        }
+        out.push((issuer.to_owned(), audience.to_owned()));
+    }
+    out
+}
+
+async fn discover_trusted_issuer(
+    http: &reqwest::Client,
+    issuer: &str,
+    audience: &str,
+) -> Option<Arc<identikey_oidc_client::OidcClient>> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        identikey_oidc_client::OidcClient::discover(issuer, audience, http.clone()),
+    )
+    .await
+    {
+        Ok(Ok(client)) => Some(Arc::new(client)),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, issuer, "trusted oidc issuer unreachable");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(issuer, "trusted oidc issuer discovery timed out");
+            None
+        }
+    }
+}
+
+async fn load_trusted_oidc_issuers(
+    http: &reqwest::Client,
+    primary: Option<&identikey_oidc_client::OidcClient>,
+    default_audience: &str,
+) -> (
+    Arc<std::sync::RwLock<Vec<Arc<identikey_oidc_client::OidcClient>>>>,
+    Arc<std::sync::Mutex<PendingOidc>>,
+) {
+    let empty = || {
+        (
+            Arc::new(std::sync::RwLock::new(Vec::new())),
+            Arc::new(std::sync::Mutex::new(PendingOidc {
+                specs: Vec::new(),
+                not_before: std::time::Instant::now(),
+            })),
+        )
+    };
+    let Some(primary) = primary else {
+        return empty();
+    };
+    let audience = env::var("CONDUIT_OIDC_TRUSTED_AUDIENCE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_audience.to_owned());
+    let raw = env::var("CONDUIT_OIDC_TRUSTED_ISSUERS").unwrap_or_default();
+    let specs = trusted_oidc_specs(&raw, &audience, primary.issuer());
+    let mut loaded = Vec::new();
+    let mut pending = Vec::new();
+    for (issuer, audience) in specs {
+        match discover_trusted_issuer(http, &issuer, &audience).await {
+            Some(client) => {
+                tracing::info!(issuer = %issuer, audience = %audience, "trusted oidc issuer ready");
+                loaded.push(client);
+            }
+            None => pending.push((issuer, audience)),
+        }
+    }
+    (
+        Arc::new(std::sync::RwLock::new(loaded)),
+        Arc::new(std::sync::Mutex::new(PendingOidc {
+            specs: pending,
+            not_before: std::time::Instant::now() + std::time::Duration::from_secs(30),
+        })),
+    )
+}
+
 const DEFAULT_OIDC_ISSUER: &str = "https://auth.identikey.me";
 
 /// `(issuer, explicit)`. `explicit` is false when the identikey.me default
@@ -907,6 +1071,19 @@ mod oidc_issuer_tests {
         let (iss, explicit) = oidc_issuer_from(Some("https://idp.example/".into())).unwrap();
         assert_eq!(iss, "https://idp.example");
         assert!(explicit);
+    }
+
+    #[test]
+    fn trusted_issuers_skip_the_primary_and_keep_an_audience_override() {
+        let specs = trusted_oidc_specs(
+            "https://auth.identikey.me/, http://identikey.hkuy.mesh:8070, https://auth.identikey.me|other",
+            "conduit",
+            "http://identikey.hkuy.mesh:8070",
+        );
+        assert_eq!(
+            specs,
+            vec![("https://auth.identikey.me".to_owned(), "conduit".to_owned())]
+        );
     }
 }
 

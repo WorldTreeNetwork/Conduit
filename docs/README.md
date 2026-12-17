@@ -67,6 +67,7 @@ checkpoints are marked 🚦.
 ### Experimental
 
 - [`iroh-transport`](features/iroh-transport.md) — federation over iroh P2P
+- [`identikey-sidecars`](features/identikey-sidecars.md) — IdentiKey integration and sidecar AS niches (mjolnir-host, recrypt-media)
 
 ## Authority
 

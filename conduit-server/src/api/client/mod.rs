@@ -164,8 +164,21 @@ pub trait AuthState: Clone + Send + Sync + 'static + conduit::room::RoomEventSen
     }
 
     /// Configured identikey-core (or any OIDC) RP client. Default: none.
+    /// This is the authority the homeserver asks (SSO redirect).
     fn oidc_client(&self) -> Option<Arc<OidcClient>> {
         None
+    }
+
+    /// Primary issuer first, then any extra issuers whose signatures are
+    /// also accepted. Default: just [`oidc_client`](Self::oidc_client).
+    fn oidc_trusted_clients(&self) -> Vec<Arc<OidcClient>> {
+        self.oidc_client().into_iter().collect()
+    }
+
+    /// Discover extra issuers that were unreachable earlier. Default: no-op.
+    /// Must not block login when nothing is pending.
+    fn prepare_oidc_trusted_clients(&self) -> impl std::future::Future<Output = ()> + Send {
+        async {}
     }
 
     /// Confidential-client knobs for Matrix SSO redirect. Default: none
@@ -772,27 +785,56 @@ async fn identikey_login<S: AuthState>(state: S, body: LoginRequest) -> Response
     login_response(&state, &logged_in.user_id, &body).await
 }
 
+/// Accept a JWT from the primary issuer or any extra trusted issuer.
+/// The first client that verifies signature, `iss`, `aud`, and `exp` wins.
+pub async fn accept_oidc_token(
+    clients: &[Arc<OidcClient>],
+    token: &str,
+    now: u64,
+) -> Result<identikey_oidc_client::OidcIdentity, String> {
+    if clients.is_empty() {
+        return Err("oidc login is not configured".into());
+    }
+    let mut last = String::from("token was not accepted");
+    for client in clients {
+        match client.validate(token, now).await {
+            Ok(identity) => return Ok(identity),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+/// Link key for a verified token. Primary-issuer subjects stay on the
+/// historical `oidc:{sub}` key. Extra issuers are namespaced.
+pub fn oidc_link_key(state_issuer: Option<&str>, identity: &identikey_oidc_client::OidcIdentity) -> String {
+    match state_issuer {
+        Some(primary) => {
+            conduit::identity::oidc_account_key(&identity.issuer, &identity.subject, primary)
+        }
+        None => conduit::identity::oidc_account_key(&identity.issuer, &identity.subject, ""),
+    }
+}
+
 /// The `io.identikey.oidc` branch of `POST /login`.
 ///
 /// The host verifies the OP JWT; the kernel only sees `sub`. An
 /// unlinked subject fails closed — same rule as identikey-auth.
 async fn oidc_login<S: AuthState>(state: S, body: LoginRequest) -> Response {
-    let Some(client) = state.oidc_client() else {
-        return MatrixError::forbidden("oidc login is not configured").into_response();
-    };
     let Some(token) = body.token.as_deref() else {
         return MatrixError::forbidden("oidc login requires a token").into_response();
     };
-    let identity = match client
-        .validate(token, now_unix().max(0) as u64)
-        .await
-    {
+    state.prepare_oidc_trusted_clients().await;
+    let clients = state.oidc_trusted_clients();
+    let identity = match accept_oidc_token(&clients, token, now_unix().max(0) as u64).await {
         Ok(id) => id,
-        Err(e) => return MatrixError::forbidden(e.to_string()).into_response(),
+        Err(e) => return MatrixError::forbidden(e).into_response(),
     };
-    let logged_in = match conduit::identity::login_oidc_subject(
+    let primary = state.oidc_client().map(|c| c.issuer().to_owned());
+    let key = oidc_link_key(primary.as_deref(), &identity);
+    let logged_in = match conduit::identity::login_oidc_subject_key(
         state.storage().as_ref(),
-        &identity.subject,
+        &key,
     )
     .await
     {

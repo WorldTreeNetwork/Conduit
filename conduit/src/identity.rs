@@ -162,7 +162,7 @@ impl IdentityVerifier {
     }
 }
 
-/// Storage key for an OIDC `sub` from a configured identikey-core OP.
+/// Storage key for an OIDC `sub` from the primary identikey-core OP.
 ///
 /// The host verifies the JWT (identikey-oidc-client). The kernel only
 /// ever sees the subject string, so `conduit` does not depend on that
@@ -171,17 +171,38 @@ pub fn oidc_identity_key(subject: &str) -> String {
     format!("oidc:{subject}")
 }
 
-/// Resolve a verified OIDC `sub` to a local MXID. Unlinked fails closed.
+/// Storage key for a verified `(issuer, sub)`.
+///
+/// The primary issuer keeps [`oidc_identity_key`] so existing links stay
+/// valid. Any other trusted issuer is namespaced by its issuer URL, so a
+/// subject string minted by `auth.identikey.me` cannot log in as the same
+/// string minted by the local OP.
+pub fn oidc_account_key(issuer: &str, subject: &str, primary_issuer: &str) -> String {
+    let issuer = issuer.trim_end_matches('/');
+    let primary = primary_issuer.trim_end_matches('/');
+    if issuer == primary {
+        oidc_identity_key(subject)
+    } else {
+        format!("oidc:{issuer}:{subject}")
+    }
+}
+
+/// Resolve a verified OIDC `sub` from the primary issuer to a local MXID.
+/// Unlinked fails closed.
 pub async fn login_oidc_subject(storage: &dyn Storage, subject: &str) -> Result<LoggedIn> {
-    let key = oidc_identity_key(subject);
+    login_oidc_subject_key(storage, &oidc_identity_key(subject)).await
+}
+
+/// Resolve an already-built OIDC link key (`oidc:…`) to a local MXID.
+pub async fn login_oidc_subject_key(storage: &dyn Storage, key: &str) -> Result<LoggedIn> {
     let user_id = storage
-        .user_for_identikey(&key)
+        .user_for_identikey(key)
         .await
         .map_err(|e| IdentityError::Storage(e.to_string()))?
         .ok_or(IdentityError::Unlinked)?;
     Ok(LoggedIn {
         user_id,
-        fingerprint: key,
+        fingerprint: key.to_owned(),
     })
 }
 
@@ -464,5 +485,23 @@ mod tests {
             .unwrap();
         let logged_in = login_oidc_subject(&storage, "xid-alice").await.unwrap();
         assert_eq!(logged_in.user_id, ALICE);
+    }
+
+    #[test]
+    fn extra_issuer_subject_does_not_reuse_the_primary_link() {
+        let primary = "http://identikey.hkuy.mesh:8070";
+        let global = "https://auth.identikey.me";
+        assert_eq!(
+            oidc_account_key(primary, "same-sub", primary),
+            oidc_identity_key("same-sub")
+        );
+        assert_ne!(
+            oidc_account_key(global, "same-sub", primary),
+            oidc_identity_key("same-sub")
+        );
+        assert_eq!(
+            oidc_account_key(&format!("{global}/"), "same-sub", primary),
+            format!("oidc:{global}:same-sub")
+        );
     }
 }

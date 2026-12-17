@@ -452,12 +452,11 @@ async fn register_user<S: AuthState>(state: &S, body: RegisterBody, headers: &He
         }
     }
     if let Some(token) = body.oidc_token.as_deref() {
-        let Some(client) = state.oidc_client() else {
-            return MatrixError::forbidden("oidc is not configured").into_response();
-        };
-        let identity = match client.validate(token, now_unix().max(0) as u64).await {
+        state.prepare_oidc_trusted_clients().await;
+        let clients = state.oidc_trusted_clients();
+        let identity = match super::accept_oidc_token(&clients, token, now_unix().max(0) as u64).await {
             Ok(id) => id,
-            Err(e) => return MatrixError::forbidden(e.to_string()).into_response(),
+            Err(e) => return MatrixError::forbidden(e).into_response(),
         };
         if let Some(claimed) = body.oidc_sub.as_deref() {
             if claimed != identity.subject {
@@ -465,7 +464,8 @@ async fn register_user<S: AuthState>(state: &S, body: RegisterBody, headers: &He
                     .into_response();
             }
         }
-        let key = conduit::identity::oidc_identity_key(&identity.subject);
+        let primary = state.oidc_client().map(|c| c.issuer().to_owned());
+        let key = super::oidc_link_key(primary.as_deref(), &identity);
         if let Err(e) =
             conduit::identity::link_at_registration(state.storage().as_ref(), &key, &user_id).await
         {
